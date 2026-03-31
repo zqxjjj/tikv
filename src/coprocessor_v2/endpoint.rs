@@ -7,7 +7,10 @@ use coprocessor_plugin_api::*;
 use kvproto::kvrpcpb;
 use semver::VersionReq;
 
-use super::{config::Config, plugin_registry::PluginRegistry, raw_storage_impl::RawStorageImpl};
+use super::{
+    config::Config, plugin_registry::PluginRegistry, raw_storage_impl::RawStorageImpl,
+    vector_search,
+};
 use crate::storage::{self, Engine, Storage, lock_manager::LockManager};
 
 #[allow(clippy::large_enum_variant)]
@@ -52,23 +55,67 @@ impl Endpoint {
     /// Each request is dispatched to the corresponding coprocessor plugin based
     /// on it's `copr_name` field. A plugin with a matching name must be loaded
     /// by TiKV, otherwise an error is returned.
+    ///
+    /// The built-in "vector_search" handler is checked first, before plugin
+    /// lookup, to support SPANN vector search push-down without requiring an
+    /// external plugin.
     #[inline]
     pub fn handle_request<E: Engine, L: LockManager, F: KvFormat>(
         &self,
         storage: &Storage<E, L, F>,
         req: kvrpcpb::RawCoprocessorRequest,
     ) -> impl Future<Output = kvrpcpb::RawCoprocessorResponse> {
-        let mut response = kvrpcpb::RawCoprocessorResponse::default();
+        // For vector search: decode request & start storage read synchronously
+        // (borrows storage briefly), then hand off owned futures to async block.
+        if req.copr_name == "vector_search" {
+            let decode_result = vector_search::VectorSearchRequest::decode(&req.data);
+            let storage_fut = decode_result.as_ref().ok().map(|sr| {
+                let ctx = req.get_context().clone();
+                let keys = sr.posting_keys.clone();
+                storage.raw_batch_get(ctx, String::new(), keys)
+            });
 
-        let coprocessor_result = self.handle_request_impl(storage, req);
+            return futures::future::Either::Left(async move {
+                let mut response = kvrpcpb::RawCoprocessorResponse::default();
 
-        match coprocessor_result {
-            Ok(data) => response.set_data(data),
-            Err(CoprocessorError::RegionError(region_err)) => response.set_region_error(region_err),
-            Err(CoprocessorError::Other(o)) => response.set_error(o),
+                let search_req = match decode_result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        response.set_error(e);
+                        return response;
+                    }
+                };
+
+                match storage_fut.unwrap().await {
+                    Ok(batch_result) => {
+                        let posting_data: Vec<(Vec<u8>, Vec<u8>)> = batch_result
+                            .into_iter()
+                            .filter_map(|r| r.ok())
+                            .collect();
+                        let resp =
+                            vector_search::process_postings(&search_req, &posting_data);
+                        response.set_data(resp.encode());
+                    }
+                    Err(e) => {
+                        response.set_error(format!("storage error: {}", e));
+                    }
+                }
+
+                response
+            });
         }
 
-        std::future::ready(response)
+        // Plugin path (fully synchronous).
+        let mut response = kvrpcpb::RawCoprocessorResponse::default();
+        let coprocessor_result = self.handle_request_impl(storage, req);
+        match coprocessor_result {
+            Ok(data) => response.set_data(data),
+            Err(CoprocessorError::RegionError(region_err)) => {
+                response.set_region_error(region_err)
+            }
+            Err(CoprocessorError::Other(o)) => response.set_error(o),
+        }
+        futures::future::Either::Right(std::future::ready(response))
     }
 
     #[inline]

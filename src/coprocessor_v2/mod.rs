@@ -31,6 +31,7 @@ mod config;
 mod endpoint;
 mod plugin_registry;
 mod raw_storage_impl;
+pub mod vector_search;
 
 pub use config::Config;
 
